@@ -1,3 +1,4 @@
+from pathlib import Path
 import pytest
 
 from scripts.preprocess import ScriptSyntaxError, preprocess_script
@@ -13,6 +14,7 @@ def test_basic_custom_tags_and_preservation():
     assert len(cuts) == 1
     c = cuts[0]
     assert c.cut_id == "0001"
+    assert c.scene_index == 0
     assert c.speaker == "speaker_a"
     assert c.style_hint == "明るく親しみやすい"
     assert c.se_notes == ["ドアが開く"]
@@ -24,39 +26,57 @@ def test_basic_custom_tags_and_preservation():
     assert c.acting_notes[1].char_offset == len("ただいまー！")
 
 
-def test_speaker_change_and_blank_line_resets_continuation():
+def test_blank_line_does_not_split_scene_and_hr_or_tag_splits_scene():
     script = (
-        "{話者:speaker_a}{継続:on}一文目です。\n"
-        "二文目も継続します。\n"
-        "{話者:speaker_b}話者が変わったら継続は自動で切れます。\n"
-        "{継続:on}続けて話します。\n\n"
-        "空行を挟んだら場面転換で継続は切れます。\n"
+        "{話者:ref01}\n"
+        "一段落目です。\n\n"
+        "空行1行ではシーンは切れません。\n\n\n"
+        "空行2行でもシーンは切れません。\n"
+        "---\n"
+        "区切り線でシーン1になります。\n"
+        "{シーン転換}\n"
+        "明示タグでシーン2になります。\n"
     )
-    # 1. デフォルト（連続行まとめON）: 3カットに集約され、話者切替と空行で継続リセット
-    cuts_merged = preprocess_script(script, target_max_chars=200, merge_consecutive_lines=True)
-    assert len(cuts_merged) == 3
-    assert cuts_merged[0].continue_prev is True
-    assert cuts_merged[1].speaker == "speaker_b"
-    assert cuts_merged[1].continue_prev is False
-    assert cuts_merged[2].continue_prev is False
-
-    # 2. --keep-lines 相当（まとめOFF）: 5カットになり4行目だけ継続ON
-    cuts = preprocess_script(script, target_max_chars=200, merge_consecutive_lines=False)
+    cuts = preprocess_script(script, max_continuous_cuts=3)
     assert len(cuts) == 5
-    assert cuts[0].continue_prev is True
-    assert cuts[1].continue_prev is True
-    assert cuts[2].speaker == "speaker_b"
-    assert cuts[2].continue_prev is False
-    assert cuts[3].continue_prev is True
-    assert cuts[4].continue_prev is False
+    # シーン番号の確認
+    assert [c.scene_index for c in cuts] == [0, 0, 0, 1, 2]
+    # "---" 自体は読み上げテキストに含まれないこと
+    assert all("---" not in c.plain_text for c in cuts)
+    # 案A継続: シーン0内で 1=False, 2=True, 3=True、シーン転換後の4,5=False
+    assert [c.continue_prev for c in cuts] == [False, True, True, False, False]
+
+
+def test_speaker_change_keeps_scene_but_resets_audio_continue_and_same_speaker_keeps_continue():
+    script = (
+        "{話者:ref_a}\n"
+        "Aさんのセリフ1。\n\n"
+        "{話者:ref_a}同じ話者の再指定なので継続します。\n\n"
+        "{話者:ref_b}Bさんに変わっても同じシーンですが継続は切れます。\n\n"
+        "Bさんの次のセリフは継続します。\n"
+    )
+    cuts = preprocess_script(script, max_continuous_cuts=3)
+    assert len(cuts) == 4
+    # 全員同じシーン0のまま
+    assert [c.scene_index for c in cuts] == [0, 0, 0, 0]
+    # 1(A)=False, 2(同じA)=True, 3(Bに変更)=False, 4(同じB)=True
+    assert [c.continue_prev for c in cuts] == [False, True, False, True]
+
+
+def test_plan_a_refreshes_every_3_cuts():
+    script = (
+        "{話者:ref01}\n"
+        "一。\n\n二。\n\n三。\n\n四。\n\n五。\n"
+    )
+    cuts = preprocess_script(script, max_continuous_cuts=3)
+    # 1:False -> 2:True -> 3:True -> 4:False(リフレッシュ) -> 5:True
+    assert [c.continue_prev for c in cuts] == [False, True, True, False, True]
 
 
 def test_split_by_sentence_without_breaking_long_single_sentence():
-    # 1文30文字×4文 = 120文字 → target_max_chars=80 なら文境界で2カットに分割される
-    s1 = "これは最初の文で、長さを調整するためのテスト文章です。"  # 28文字
-    s2 = "続いて二番目の文で、ここで自然な分割が行われる予定です。"  # 29文字
-    s3 = "さらに三番目の文ですが、八十文字を超えるため次へ回ります。"  # 30文字
-    # 一方で1文だけで150文字の長いセリフは無理に切らない
+    s1 = "これは最初の文で、長さを調整するためのテスト文章です。"
+    s2 = "続いて二番目の文で、ここで自然な分割が行われる予定です。"
+    s3 = "さらに三番目の文ですが、上限を超えるため次へ回ります。"
     long_single = "あ" * 150 + "。"
 
     script = f"{s1}{s2}{s3}\n{long_single}"
@@ -67,8 +87,37 @@ def test_split_by_sentence_without_breaking_long_single_sentence():
     assert cuts[1].plain_text == s3
     assert cuts[2].plain_text == long_single
     assert cuts[2].duration_warning is True
-    # 語句が1文字も欠けていないこと
     assert "".join(c.plain_text for c in cuts) == s1 + s2 + s3 + long_single
+
+
+def test_fullwidth_colon_speaker():
+    cuts = preprocess_script("{話者：ref41_01}テストです。")
+    assert cuts[0].speaker == "ref41_01"
+
+
+def test_merge_consecutive_lines_up_to_target():
+    script = (
+        "{話者：ref41_01}\n"
+        "一行目のセリフです。\n"
+        "二行目のセリフです。\n"
+        "三行目のセリフです。\n\n"
+        "空行のあとは別カットです。\n"
+    )
+    cuts = preprocess_script(script, target_max_chars=105)
+    assert len(cuts) == 2
+    assert cuts[0].plain_text == "一行目のセリフです。二行目のセリフです。三行目のセリフです。"
+    assert cuts[1].plain_text == "空行のあとは別カットです。"
+
+
+def test_weighted_length_splits_breath_lines_with_auto_continue():
+    line = "…ひあッ…♡！…んっ…♡…"
+    script = f"{{話者:ref41_01}}\n{line}\n{line}\n{line}\n{line}\n"
+    cuts = preprocess_script(script, target_max_chars=50.0)
+    assert len(cuts) == 2
+    assert cuts[0].plain_text == line + line
+    assert cuts[0].continue_prev is False
+    assert cuts[1].plain_text == line + line
+    assert cuts[1].continue_prev is True
 
 
 @pytest.mark.parametrize(
@@ -87,30 +136,14 @@ def test_syntax_errors_fail_deterministically(bad_script: str):
     with pytest.raises(ScriptSyntaxError):
         preprocess_script(bad_script)
 
-def test_fullwidth_colon_speaker():
-    cuts = preprocess_script("{話者：ref41_01}テストです。")
-    assert cuts[0].speaker == "ref41_01"
+def test_read_text_auto_encodings(tmp_path: Path):
+    from scripts.preprocess import read_text_auto
 
-def test_merge_consecutive_lines_up_to_target():
-    script = (
-        "{話者：ref41_01}\n"
-        "一行目のセリフです。\n"
-        "二行目のセリフです。\n"
-        "三行目のセリフです。\n\n"
-        "空行のあとは別カットです。\n"
-    )
-    cuts = preprocess_script(script, target_max_chars=105)
-    assert len(cuts) == 2
-    assert cuts[0].plain_text == "一行目のセリフです。二行目のセリフです。三行目のセリフです。"
-    assert cuts[1].plain_text == "空行のあとは別カットです。"
+    sample = "{話者:ref01}\r\nテスト原稿…♡\r\n"
+    p_bom = tmp_path / "bom.txt"
+    p_bom.write_bytes(b"\xef\xbb\xbf" + sample.encode("utf-8"))
+    assert read_text_auto(p_bom) == sample
 
-def test_weighted_length_splits_breath_lines_with_auto_continue():
-    # 「…」と「♡」が多い行（重み付き約25ずつ）が3行続いた場合、重み72上限で行境界で分割され自動継続ONになる
-    line = "…ひあッ…♡！…んっ…♡…"  # 13文字だが重みは 2*6 + 1.5*2 + 1*5 = 20.0
-    script = f"{{話者:ref41_01}}\n{line}\n{line}\n{line}\n{line}\n"
-    cuts = preprocess_script(script, target_max_chars=50.0)
-    assert len(cuts) == 2
-    assert cuts[0].plain_text == line + line
-    assert cuts[0].continue_prev is False
-    assert cuts[1].plain_text == line + line
-    assert cuts[1].continue_prev is True
+    p_sjis = tmp_path / "sjis.txt"
+    p_sjis.write_bytes("{話者:ref01}\n日本語テスト。\n".encode("cp932"))
+    assert read_text_auto(p_sjis) == "{話者:ref01}\n日本語テスト。\n"

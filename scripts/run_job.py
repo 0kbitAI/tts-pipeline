@@ -11,7 +11,7 @@ import requests
 
 from scripts.config import LLM_BASE_URL, OUTPUTS_DIR, SPEECH_BASE_URL
 from scripts.evaluator import evaluate_cut_takes, write_evaluation_reports
-from scripts.preprocess import preprocess_script, save_cuts_json
+from scripts.preprocess import preprocess_script, read_text_auto, save_cuts_json
 from scripts.synthesizer import SynthesisFailureError, load_progress, save_progress, synthesize_cut_patterns
 from scripts.tagger import tag_all_cuts
 
@@ -51,7 +51,7 @@ def run_pipeline(
 
     if force and job_dir.exists():
         print(f"[force] Resetting progress and outputs in: {job_dir}")
-        for fname in ("cuts.json", "tagged_cuts.json", "progress.json", "review_needed.json", "report.md"):
+        for fname in ("cuts.json", "scene_plan.json", "tagged_cuts.json", "progress.json", "review_needed.json", "report.md"):
             fp = job_dir / fname
             if fp.exists():
                 fp.unlink()
@@ -73,7 +73,7 @@ def run_pipeline(
     selected_dir = job_dir / "selected"
 
     print(f"[1/3] Preprocessing {input_file.name} -> {cuts_path}")
-    raw_text = input_file.read_text(encoding="utf-8")
+    raw_text = read_text_auto(input_file)
     cuts = preprocess_script(raw_text, default_speaker=default_speaker, default_speed=speed)
     save_cuts_json(cuts, cuts_path)
 

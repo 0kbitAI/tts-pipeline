@@ -21,3 +21,5 @@ CODEC_DECODER = os.getenv("CODEC_DECODER", "w768-48k")
 # カット分割設定（重み付き文字数ベース: 実測 15〜18秒前後が黄金ゾーン）
 TARGET_MAX_WEIGHT = 72.0
 LONG_CUT_WARN_WEIGHT = 105.0
+# 同一シーン内の original_audio 最大連続引継ぎ数（劣化防止のため4カット目で基準音声へリフレッシュ）
+MAX_CONTINUOUS_CUTS = 3

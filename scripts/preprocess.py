@@ -4,12 +4,14 @@ import json
 import re
 from dataclasses import dataclass, asdict
 from pathlib import Path
-from typing import List, Tuple
+from typing import List, Optional, Tuple
 
-from scripts.config import LONG_CUT_WARN_WEIGHT, TARGET_MAX_WEIGHT
+from scripts.config import LONG_CUT_WARN_WEIGHT, MAX_CONTINUOUS_CUTS, TARGET_MAX_WEIGHT
 
-ALLOWED_TAG_KEYS = {"演技", "SE", "話者", "継続", "スタイル", "声質", "シチュエーション", "速度"}
+ALLOWED_TAG_KEYS = {"演技", "SE", "話者", "継続", "スタイル", "声質", "シチュエーション", "速度", "シーン転換"}
+SCENE_BREAK_NAMES = {"シーン転換", "場面転換"}
 SENTENCE_END_RE = re.compile(r"([^。！？\n]+[。！？]+(?:[」』）\)]+)?|[^。！？\n]+$)")
+HR_LINE_RE = re.compile(r"^-{3,}$")
 
 
 class ScriptSyntaxError(ValueError):
@@ -26,6 +28,7 @@ class InlineNote:
 @dataclass
 class CutItem:
     cut_id: str
+    scene_index: int
     paragraph_index: int
     plain_text: str
     char_count: int
@@ -43,12 +46,6 @@ class CutItem:
 
 
 def calc_weighted_length(text: str) -> float:
-    """
-    発話時間への影響を考慮した重み付き文字数を算出する。
-    ・三点リーダー/句読点 (… 。 、 ！ ？): 2.0
-    ・記号/余韻 (♡ ♥ ♪ ♫): 1.5
-    ・その他通常文字: 1.0
-    """
     w = 0.0
     for ch in text:
         if ch in "…‥。、！？!?":
@@ -60,6 +57,17 @@ def calc_weighted_length(text: str) -> float:
         else:
             w += 1.0
     return round(w, 2)
+
+
+def read_text_auto(path: Path) -> str:
+    """UTF-8(BOMあり/なし), CP932(Shift-JIS), UTF-16 を自動判定して読み込む。"""
+    raw = path.read_bytes()
+    for enc in ("utf-8-sig", "utf-8", "cp932", "utf-16"):
+        try:
+            return raw.decode(enc)
+        except UnicodeDecodeError:
+            continue
+    return raw.decode("utf-8", errors="replace")
 
 
 def validate_and_parse_line(line: str, line_no: int) -> Tuple[str, List[Tuple[int, str, str]]]:
@@ -110,8 +118,12 @@ def validate_and_parse_line(line: str, line_no: int) -> Tuple[str, List[Tuple[in
                     if not (0.25 <= spd <= 4.0):
                         raise ScriptSyntaxError(f"Line {line_no}, col {i + 1}: '{{速度:...}}' は 0.25〜4.0 の範囲で指定してください。")
             else:
-                key = "演技"
-                val = inner_stripped
+                if inner_stripped in SCENE_BREAK_NAMES:
+                    key = "シーン転換"
+                    val = inner_stripped
+                else:
+                    key = "演技"
+                    val = inner_stripped
 
             tags.append((plain_len, key, val))
             i = close_idx + 1
@@ -133,7 +145,6 @@ def split_sentences_preserve(text: str) -> List[str]:
 
 
 def estimate_seconds(weighted_len: float, speed: float = 1.0) -> float:
-    # 実測に基づく係数: 重み1.0あたり約0.22秒 (/ speed)
     return round((weighted_len * 0.22) / max(0.25, speed), 2)
 
 
@@ -144,11 +155,12 @@ def preprocess_script(
     target_max_chars: float = TARGET_MAX_WEIGHT,
     long_warn_chars: float = LONG_CUT_WARN_WEIGHT,
     merge_consecutive_lines: bool = True,
+    max_continuous_cuts: int = MAX_CONTINUOUS_CUTS,
 ) -> List[CutItem]:
     lines = script_text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
 
     current_speaker = default_speaker
-    current_continue = False
+    explicit_continue: Optional[bool] = None  # None=自動(案A), True=強制ON, False=強制OFF
     current_style = ""
     current_voice_caption = ""
     current_situation = ""
@@ -158,46 +170,71 @@ def preprocess_script(
     pending_se: List[str] = []
 
     raw_blocks: List[dict] = []
+    scene_index = 0
     paragraph_index = 0
     in_paragraph = False
+    has_any_block_in_scene = False
     original_plain_concat: List[str] = []
 
     for idx, raw_line in enumerate(lines, start=1):
         plain_line, tags = validate_and_parse_line(raw_line, idx)
         stripped_plain = plain_line.strip()
 
+        # 空行は段落/間の区切りであり、シーン転換にはしない
         if not stripped_plain and not tags:
             if in_paragraph:
                 paragraph_index += 1
                 in_paragraph = False
-            current_continue = False
             continue
 
-        in_paragraph = True
-        original_plain_concat.append(stripped_plain)
+        # Markdown 区切り線 (---) 単独行はシーン転換
+        if HR_LINE_RE.match(stripped_plain) and not tags:
+            if has_any_block_in_scene:
+                scene_index += 1
+                has_any_block_in_scene = False
+            if in_paragraph:
+                paragraph_index += 1
+                in_paragraph = False
+            explicit_continue = False
+            continue
 
+        # 制御タグの確認
         line_acting: List[InlineNote] = []
         line_se: List[str] = []
-        cut_continue = current_continue
         leading_spaces = len(plain_line) - len(plain_line.lstrip())
         settings_changed_at_head = False
+        speaker_changed_at_head = False
+        explicit_cont_for_block: Optional[bool] = explicit_continue
+        scene_broke_before_text = False
 
         for offset, kind, val in tags:
             adj_offset = max(0, offset - leading_spaces)
-            if kind == "話者":
+            if kind == "シーン転換":
+                if has_any_block_in_scene or raw_blocks:
+                    scene_index += 1
+                    has_any_block_in_scene = False
+                if in_paragraph:
+                    paragraph_index += 1
+                    in_paragraph = False
+                explicit_continue = False
+                explicit_cont_for_block = False
+                scene_broke_before_text = True
+            elif kind == "話者":
+                # 同じ話者の連続指定時は何もしない
                 if val != current_speaker:
+                    speaker_changed_at_head = (adj_offset == 0)
                     if adj_offset == 0:
                         settings_changed_at_head = True
-                        cut_continue = False
-                    current_continue = False
+                        explicit_cont_for_block = False
+                    explicit_continue = None
                 current_speaker = val
             elif kind == "継続":
                 new_cont = (val == "on")
                 if adj_offset == 0:
                     if not new_cont:
                         settings_changed_at_head = True
-                    cut_continue = new_cont
-                current_continue = new_cont
+                    explicit_cont_for_block = new_cont
+                explicit_continue = new_cont
             elif kind == "スタイル":
                 if val != current_style and adj_offset == 0:
                     settings_changed_at_head = True
@@ -225,6 +262,10 @@ def preprocess_script(
             pending_se.extend(line_se)
             continue
 
+        in_paragraph = True
+        has_any_block_in_scene = True
+        original_plain_concat.append(stripped_plain)
+
         merged_acting = [InlineNote(0, n.kind, n.value) for n in pending_acting] + line_acting
         merged_se = pending_se + line_se
         pending_acting.clear()
@@ -233,7 +274,9 @@ def preprocess_script(
         can_merge = (
             merge_consecutive_lines
             and raw_blocks
+            and not scene_broke_before_text
             and not settings_changed_at_head
+            and raw_blocks[-1]["scene_index"] == scene_index
             and raw_blocks[-1]["paragraph_index"] == paragraph_index
             and raw_blocks[-1]["speaker"] == current_speaker
             and raw_blocks[-1]["style_hint"] == current_style
@@ -251,23 +294,15 @@ def preprocess_script(
                 prev_blk["acting_notes"].append(InlineNote(base_offset + n.char_offset, n.kind, n.value))
             prev_blk["se_notes"].extend(merged_se)
         else:
-            # 同一段落内で重み上限によりブロックが分かれた場合、テンション維持のため自動で continue_prev=True にする
-            auto_cont = cut_continue
-            if (
-                merge_consecutive_lines
-                and raw_blocks
-                and not settings_changed_at_head
-                and raw_blocks[-1]["paragraph_index"] == paragraph_index
-                and raw_blocks[-1]["speaker"] == current_speaker
-            ):
-                auto_cont = True
-
             raw_blocks.append(
                 {
+                    "scene_index": scene_index,
                     "paragraph_index": paragraph_index,
                     "text": stripped_plain,
                     "speaker": current_speaker,
-                    "continue_prev": auto_cont,
+                    "explicit_continue": None if speaker_changed_at_head else explicit_cont_for_block,
+                    "speaker_changed": speaker_changed_at_head,
+                    "scene_broke": scene_broke_before_text,
                     "style_hint": current_style,
                     "voice_caption_hint": current_voice_caption,
                     "situation_hint": current_situation,
@@ -276,9 +311,15 @@ def preprocess_script(
                     "se_notes": merged_se,
                 }
             )
+            # 1回限りの明示継続/非継続を消費した後は自動判定(None)へ戻す（on が明示維持されている場合は維持）
+            if explicit_continue is False:
+                explicit_continue = None
 
     cuts: List[CutItem] = []
     cut_seq = 1
+    prev_scene: Optional[int] = None
+    prev_speaker: Optional[str] = None
+    chain_len = 0  # 同一音声リフレッシュ用カウンタ (1 = 基準音声で新規生成, 2..max_continuous_cuts = 継続)
 
     for blk in raw_blocks:
         text = blk["text"]
@@ -318,7 +359,43 @@ def preprocess_script(
                         )
                     )
 
-            is_cont = blk["continue_prev"] if sub_idx == 0 else True
+            cur_scene = blk["scene_index"]
+            cur_speaker = blk["speaker"]
+            can_technically_continue = (
+                prev_scene is not None
+                and cur_scene == prev_scene
+                and cur_speaker == prev_speaker
+            )
+
+            if not can_technically_continue:
+                is_cont = False
+                chain_len = 1
+            elif sub_idx > 0:
+                # 18秒超の段落内分割は同じ文脈なので最大継続数を超えても継続優先（ただし上限保護あり）
+                if chain_len < max_continuous_cuts + 1:
+                    is_cont = True
+                    chain_len += 1
+                else:
+                    is_cont = False
+                    chain_len = 1
+            elif blk["explicit_continue"] is False:
+                is_cont = False
+                chain_len = 1
+            elif blk["explicit_continue"] is True:
+                is_cont = True
+                chain_len += 1
+            else:
+                # 案A寄り自動継続: 最大 max_continuous_cuts カット連続（例: 3カット）まで継続し、4カット目でリフレッシュ
+                if chain_len < max_continuous_cuts:
+                    is_cont = True
+                    chain_len += 1
+                else:
+                    is_cont = False
+                    chain_len = 1
+
+            prev_scene = cur_scene
+            prev_speaker = cur_speaker
+
             char_cnt = len(chunk_text)
             w_len = calc_weighted_length(chunk_text)
             est_sec = estimate_seconds(w_len, speed=blk["speed"])
@@ -326,13 +403,14 @@ def preprocess_script(
             cuts.append(
                 CutItem(
                     cut_id=f"{cut_seq:04d}",
+                    scene_index=cur_scene,
                     paragraph_index=blk["paragraph_index"],
                     plain_text=chunk_text,
                     char_count=char_cnt,
                     weighted_length=w_len,
                     estimated_seconds=est_sec,
                     duration_warning=(w_len > long_warn_chars),
-                    speaker=blk["speaker"],
+                    speaker=cur_speaker,
                     continue_prev=is_cont,
                     style_hint=blk["style_hint"],
                     voice_caption_hint=blk["voice_caption_hint"],
@@ -369,7 +447,7 @@ if __name__ == "__main__":
     parser.add_argument("--keep-lines", action="store_true")
     args = parser.parse_args()
 
-    text = args.input_file.read_text(encoding="utf-8")
+    text = read_text_auto(args.input_file)
     result = preprocess_script(
         text,
         default_speaker=args.default_speaker,
