@@ -14,22 +14,17 @@ from scripts.tag_validator import validate_irodori_tagging
 
 LLM_IDLE_TIMEOUT_SEC = int(os.getenv("LLM_IDLE_TIMEOUT", "60"))
 
-# 8分類フィルタを撤廃し、tags.md の全ジャンル語彙と自由記述ルールを網羅した完全リファレンス
-FULL_TAG_REFERENCE = """【Irodori-TTS v5 信頼済みタグ・語彙リファレンス（ジャンル制限なし・自由選択可）】
-■ Deliveryタグ（発話の冒頭や演技変化箇所に配置。下記例のほか、形容詞を2〜3語カンマ区切りで自由に組合せ可）
-  ・ナレーション/落ち着き: [calm narrative tone], [calm, gentle narrative tone], [calm, matter-of-fact], [calm, measured narration], [calm, reflective narration], [calm, somber narrative tone], [serious, composed], [serious, dramatic narration], [serious, hushed], [solemn, measured narration]
-  ・会話/自然: [amused, smiling tone], [animated, conversational], [calm, conversational], [casual, conversational], [conversational], [earnest, conversational], [relaxed, conversational], [thoughtful, conversational], [thoughtful, hesitant]
-  ・キャラクター感情: [calm, reassuring], [cheerful and enthusiastic], [cheerful, animated], [cheerful, energetic], [curious, animated], [flustered, breathy], [flustered, defensive], [flustered, stammering], [gentle, breathy], [playful, teasing], [shy, breathy], [startled, breathy], [surprised, breathy], [tearful, trembling], [tender, breathy], [weary, breathy], [furious, shouting], [indignant, shouting], [low, menacing]
-  ・親密/囁き/吐息: [affectionate, breathy], [breathless, trembling], [breathy, coy], [breathy, exhausted], [breathy, flustered], [breathy, gentle], [breathy, intimate], [breathy, pleading], [breathy, soothing], [breathy, teasing], [gentle, soothing], [playful, teasing, breathy], [shy, breathy, hesitant], [sleepy, breathy], [teasing, breathy], [teasing, intimate]
-  ・サスペンス/コメディ/興奮/命令: [hushed, tense], [tense, hushed], [urgent, tense], [calm, deadpan], [exasperated], [exasperated, incredulous], [playfully exasperated], [wryly amused], [excited, animated], [excited, breathless], [commanding], [stern, commanding], [urgent, commanding]
-  ・組合せ用形容詞(Descriptors): affectionate, amused, animated, breathless, breathy, calm, cheerful, coaxing, commanding, composed, concerned, confident, contemplative, coy, curious, deadpan, determined, drawn-out, earnest, energetic, enthusiastic, exasperated, excited, exhausted, fearful, flustered, frantic, gentle, hesitant, hushed, indignant, intimate, low, menacing, ominous, panicked, playful, pleading, questioning, reassuring, reflective, relaxed, serious, shy, sleepy, smiling, solemn, somber, soothing, startled, stern, strained, suspenseful, tearful, teasing, tender, tense, thoughtful, trembling, urgent, warm, weak, weary, wistful
+FULL_TAG_REFERENCE = """【Irodori-TTS v5 信頼済みタグ・語彙リファレンス（フォールバック用）】
+■ Delivery基礎語彙: calm, gentle, soft, breathy, breathless, trembling, shaky, strained, panting, flustered, teasing, playful, cheerful, animated, serious, hushed, tender, tearful, weary, furious, shouting, low, menacing, commanding, conversational, narrative, reflective, intimate, reassuring, hesitant, shy, startled, surprised, exasperated, deadpan, wryly, amused
+■ Sound/Event: [pause], [brief pause], [long pause], [soft breath], [soft exhale], [soft inhale], [sharp inhale], [shaky inhale], [gasp], [sharp gasp], [shaky gasp], [soft breathy giggle], [breathy chuckle], [breathy sigh], [soft sigh], [panting], [choked sob], [sniffle]
+■ Scoped(7種): <soft>...</soft>, <whisper>...</whisper>, <slow>...</slow>, <fast>...</fast>, <forceful>...</forceful>, <emphasis>...</emphasis>, <stress>...</stress>"""
 
-■ Sound/Eventタグ（音の鳴る箇所・冒頭・句読点直後に配置）
-  ・間/呼吸: [pause], [brief pause], [short pause], [long pause], [tense pause], [audible breath], [audible inhalation], [soft breath], [soft exhale], [soft breathy exhale], [soft inhale], [soft inhalation], [sharp inhale], [shaky inhale], [quick breath], [panting]
-  ・笑い/ため息/驚き: [chuckle], [breathy chuckle], [light breathy chuckle], [soft breathy chuckle], [soft breathy giggle], [breathy giggle], [laughing], [laughing through speech], [breathy sigh], [soft sigh], [soft breathy sigh], [long breathy sigh], [gasp], [sharp gasp], [shaky gasp], [choked sob], [sniffle]
 
-■ Scopedタグ（7種のみ・必ず開始と終了をペアにする）
-  <soft>...</soft>, <whisper>...</whisper>, <slow>...</slow>, <fast>...</fast>, <forceful>...</forceful>, <emphasis>...</emphasis>, <stress>...</stress>"""
+def load_tag_reference() -> str:
+    lex_path = Path(__file__).resolve().parent.parent / "docs" / "tier1_lexicon.txt"
+    if lex_path.exists():
+        return lex_path.read_text(encoding="utf-8").strip()
+    return FULL_TAG_REFERENCE
 
 
 def strip_thinking_blocks(text: str) -> str:
@@ -45,11 +40,6 @@ def call_lm_studio(
     temperature: float = 0.2,
     idle_timeout: int = LLM_IDLE_TIMEOUT_SEC,
 ) -> str:
-    """
-    SSE ストリーミング (stream=True) でトークンを受信する。
-    全体の経過時間ではなく「チャンク間の無通信時間 (idle_timeout)」でタイムアウト判定するため、
-    低速な Dense モデルが思考・出力を継続している限り途中で切断されない。
-    """
     payload = {
         "model": model,
         "messages": messages,
@@ -61,9 +51,9 @@ def call_lm_studio(
     reasoning_chars = 0
     last_dot_time = time.time()
     start_time = last_dot_time
-    max_wall_sec = 1800  # 無限ハング防止の安全上限 (30分)
-
+    max_wall_sec = 1800
     printed_progress = False
+
     with requests.post(
         f"{base_url}/chat/completions",
         json=payload,
@@ -143,12 +133,6 @@ def _format_cuts_for_plan(cuts: List[Dict[str, Any]]) -> str:
 
 
 def parse_plan_lines(raw_text: str, valid_cut_ids: set[str]) -> Tuple[str, Dict[str, Dict[str, str]], List[str]]:
-    """
-    Pass 1 の軽量 1行フォーマットをパースし、構文・網羅性を検証する。
-    形式:
-      SUMMARY: 全体の流れ
-      0001 | 前後の繋がりにおける役割・感情 | 話し方メモ
-    """
     cleaned = strip_thinking_blocks(raw_text)
     summary = ""
     parsed_cuts: Dict[str, Dict[str, str]] = {}
@@ -165,18 +149,24 @@ def parse_plan_lines(raw_text: str, valid_cut_ids: set[str]) -> Tuple[str, Dict[
             parts = [p.strip() for p in line.split("|")]
             cid = re.sub(r"[\[\]]", "", parts[0]).strip()
             if cid not in valid_cut_ids:
-                # 対象外IDやヘッダ行は無視
                 if re.fullmatch(r"\d{4}", cid):
                     parse_errors.append(f"Line {line_no}: 未知の cut_id '{cid}'")
                 continue
             if len(parts) < 3:
-                parse_errors.append(f"Line {line_no} ({cid}): '|' 区切りは3列必要です。")
+                parse_errors.append(f"Line {line_no} ({cid}): '|' 区切りは3〜4列必要です。")
                 continue
-            scene_emotion = parts[1][:80]
-            style_caption = parts[2][:40] if parts[2] not in {"-", "なし", "特になし"} else ""
+            if len(parts) >= 4:
+                surface = parts[1][:80]
+                bodily = parts[2][:80]
+                scene_emotion = f"表: {surface} / 裏・身体: {bodily}"
+                raw_style = parts[3]
+            else:
+                scene_emotion = parts[1][:120]
+                raw_style = parts[2]
             if not scene_emotion:
                 parse_errors.append(f"Line {line_no} ({cid}): 役割・感情の説明が空です。")
                 continue
+            style_caption = raw_style[:50] if raw_style not in {"-", "なし", "特になし"} else ""
             parsed_cuts[cid] = {
                 "scene_emotion": scene_emotion,
                 "style_caption": style_caption,
@@ -186,10 +176,6 @@ def parse_plan_lines(raw_text: str, valid_cut_ids: set[str]) -> Tuple[str, Dict[
 
 
 def _split_scene_with_overlap(scene_cuts: List[Dict[str, Any]], max_chars: int = 4500, overlap: int = 5) -> List[Tuple[List[Dict[str, Any]], set[str]]]:
-    """
-    通常(5,000文字以下)のシーンは1回で丸ごと処理する。
-    超巨大なシーンのみ、直前 overlap カットを文脈参照用に含めつつチャンク分けする。
-    """
     total_chars = sum(c.get("char_count", len(c["plain_text"])) for c in scene_cuts)
     if total_chars <= max_chars:
         return [(scene_cuts, {c["cut_id"] for c in scene_cuts})]
@@ -214,14 +200,9 @@ def generate_scene_plan(
     cuts: List[Dict[str, Any]],
     max_retries: int = 3,
 ) -> Dict[str, Any]:
-    """
-    Pass 1: シーンごとに全体を通読し（表現カテゴリを制限せず）、
-    全体の要約と各カットが前後関係の中で果たす役割・感情のガイドを作成する。
-    """
     if not cuts:
         return {"overall_summary": "", "plan_complete": True, "cuts": {}}
 
-    # scene_index ごとにまとめる（空行では分割されず、--- や {シーン転換} のみで分かれる）
     scenes: Dict[int, List[Dict[str, Any]]] = {}
     for c in cuts:
         s_idx = int(c.get("scene_index", 0))
@@ -234,13 +215,13 @@ def generate_scene_plan(
 
     sys_msg = (
         "あなたは音声ドラマ・朗読の演出監督です。\n"
-        "台本全体を通読し、前後の繋がり・心理変化・伏線（演技と本音の切り替わり等）を踏まえて、\n"
-        "各カットが前後関係の中で果たす役割と感情の流れをガイドしてください。\n"
-        "※特定の感情カテゴリに制限せず、豊かなニュアンスを日本語で自由に記述してください。\n\n"
+        "台本全体を通読し、前後の繋がり・心理の二面性・伏線（演技と本音の切り替わり等）を踏まえて、\n"
+        "各カットの演出ガイドを作成してください。\n"
+        "※感情を単純な1語に丸めず、表向きの態度だけでなく『内面の感情』や『身体的反応（息切れ・震え・声の詰まり・余裕のなさ・吐息等）』を具体的に書き出してください。\n\n"
         "【厳守フォーマット（マークダウン装飾やJSONは不要）】\n"
-        "SUMMARY: このシーン全体の流れ・登場人物の感情変化の要約（2〜3文）\n"
-        "0001 | 前後の流れにおける役割・感情（25文字以内で具体的に） | 話し方メモ（15文字以内）\n"
-        "0002 | ... | ...\n"
+        "SUMMARY: このシーン全体の流れ・登場人物の感情変化の要約（2〜4文）\n"
+        "0001 | 表向きの態度・文脈上の役割 | 内面の本音・身体的反応（息遣い・震え・緊張等） | 全体の距離感・テンポ感（短め）\n"
+        "0002 | ... | ... | ...\n"
         "※必ず指定されたすべての cut_id を1行ずつ漏れなく出力すること。"
     )
 
@@ -267,7 +248,7 @@ def generate_scene_plan(
                     user_msg = (
                         f"前回の出力で以下の cut_id が不足または書式エラーでした: {missing_str}\n"
                         f"エラー詳細: {err_hint}\n"
-                        "不足している cut_id の分だけ、同じ `cut_id | 役割・感情 | 話し方メモ` 形式で補完出力してください。\n\n"
+                        "不足している cut_id の分だけ、同じ `cut_id | 表向き | 裏・身体反応 | 距離感・テンポ` 形式で補完出力してください。\n\n"
                         + block
                     )
 
@@ -302,7 +283,6 @@ def generate_scene_plan(
                 scene_summaries.append(scene_summary)
             planned_success_count += sum(1 for cid in target_ids if cid in plan_by_cut)
 
-    # 人間の明示指定 ({スタイル:...}) を保護し、万一の未完了カットは安全補完
     for c in cuts:
         cid = c["cut_id"]
         entry = plan_by_cut.get(cid, {"scene_emotion": "", "style_caption": ""})
@@ -343,11 +323,10 @@ def build_prompt(
     if explicit_style:
         style_instruction = f"台本指定スタイル（このまま使用）: {explicit_style}"
     elif planned_style:
-        style_instruction = f"全体演出に基づく話し方ガイド（15文字以内で踏襲または微調整）: {planned_style}"
+        style_instruction = f"全体演出に基づく距離感・テンポガイド: {planned_style}"
     else:
-        style_instruction = "スタイル指定なし: 15文字以内の簡潔な日本語一言、または空文字 \"\" にする。"
+        style_instruction = "スタイル指定なし: 全体の空気感・距離感を表す短い一言（20文字以内）、または空文字 \"\" にする。"
 
-    # 文脈ブロック（Pass 1 ガイド + 位置 + 直前カットの実際のタグ付き結果 + 直後セリフ）
     context_lines: List[str] = []
     if overall_summary:
         context_lines.append(f"全体の流れ: {overall_summary}")
@@ -358,7 +337,6 @@ def build_prompt(
     if prev_cuts:
         for offset_idx, pc in enumerate(prev_cuts):
             rel = len(prev_cuts) - offset_idx
-            # 同一シーンの場合のみ直前を参照（特に1つ前は付けられたタグも渡して表現を繋ぐ）
             if pc.get("scene_index") == cut.get("scene_index"):
                 if rel == 1 and pc.get("tagged_text"):
                     context_lines.append(f"[参考・1つ前のセリフ(付与済みタグ)]: {pc['tagged_text']}")
@@ -369,22 +347,28 @@ def build_prompt(
         context_lines.append(f"[参考・次のセリフ]: {next_cut['plain_text']}")
 
     context_block = "\n".join(context_lines)
+    tag_reference = load_tag_reference()
 
     system_msg = (
         "あなたは Irodori-TTS v5 のタグ付け担当です。\n"
         "与えられた【今回のタグ付け対象テキスト】のみに対し、元の日本語文字を1文字も変更・追加・削除せず、\n"
         "Irodori-TTS v5 の英語タグ [...] と許可された7種のスコープタグのみを挿入してください。\n\n"
-        f"{FULL_TAG_REFERENCE}\n\n"
-        "【絶対ルール】\n"
+        f"{tag_reference}\n\n"
+        "【絶対ルール（グラデーション遷移と感情ブレンド）】\n"
         "1. [参考・前のセリフ] や [参考・次のセリフ] は文脈・タグの流れを合わせるための参照専用です。絶対に出力 (tagged_text) に含めないこと。\n"
-        "2. 対象テキストの文字・句読点・記号（特に「…」の連続個数や「♡」「♪」の位置）を1文字も変えないこと。\n"
-        "3. [...] は必ず小文字の英語のみ（[笑い] 禁止）。タグと日本語の間にスペースを入れない。\n"
-        "4. スコープタグは <soft>, <whisper>, <slow>, <fast>, <forceful>, <emphasis>, <stress> の7種のみ使用可（<chuckle> や <sigh> は禁止、音タグは必ず [...] を使うこと）。必ず開始と閉じをペアにする。\n"
-        "5. 配置順:\n"
-        "   - <soft>/<whisper> が文全体を囲むなら Delivery は内側: `<soft>[gentle, breathy]…</soft>`\n"
-        "   - <forceful>/<fast>/<slow> は Delivery の後ろ: `[furious, shouting]<forceful>…</forceful>`\n"
-        "6. style_caption は15文字以内の短い一言または空文字にすること。\n"
-        "7. 出力は以下の JSON オブジェクト1つのみ:\n"
+        "2. **感情のグラデーション遷移（ブツ切り防止）**: 原稿の感情の揺れに合わせて、カット内の適切な位置で何度でもタグを更新・再指定してよい。\n"
+        "   ただし、全く別系統のタグへ唐突にジャンプすると音声がブツ切りになるため、直前のデリバリータグ（および前カット末尾のタグ）から形容詞を 1〜2語引き継ぎつつ少しずつ入れ替え・追加して滑らかに繋ぐこと。\n"
+        "   例: `[flustered] 〜 [flustered, tearful] 〜 [flustered, tearful, breathless]` や `[A, B, C] 〜 [A, B, D]`、音タグの後の再指定 `[A, B]…[coughing]…[A, B]`。\n"
+        "3. **1つの角括弧内に2〜3語を混ぜてブレンド**: 複雑な感情や二面性は `[tagA][tagB]` と並べず、1つの `[...]` の中にカンマ区切りで 2〜3語混ぜて表現すること（例: `[playful, flustered, breathy]`）。\n"
+        "   ※ `[A][B]` と2つ並べてよいのは `[音/息タグ][デリバリータグ]` の組合せ時のみ（例: `[soft breathy exhale][teasing, breathy]`）。\n"
+        "4. **身体的反応の反映**: 感情だけでなく、台本や演出ガイドにある身体的反応（息切れ・震え・かすれ・涙声・吐息・緊張）を `breathy`, `breathless`, `trembling`, `shaky`, `strained`, `panting`, `soft gasp`, `shaky inhale` 等の語彙で積極的に表現すること。\n"
+        "5. **サンプルのタグに引っ張られないこと**: リファレンス内の定番例に安易に偏らず、このカットの感情・身体反応に最適な形容詞を Tier 1 全語彙から柔軟に選んで組み合わせること。\n"
+        "6. **原稿厳守**: 対象テキストの文字・句読点・記号（特に「…」の連続個数や「♡」「♪」の位置）を1文字も変えないこと。\n"
+        "7. [...] は必ず小文字の英語のみ（[笑い] 禁止）。タグと日本語の間にスペースを入れない。\n"
+        "8. スコープタグは <soft>, <whisper>, <slow>, <fast>, <forceful>, <emphasis>, <stress> の7種のみ使用可（<chuckle> や <sigh> は禁止、音タグは必ず [...] を使うこと）。必ず開始と閉じをペアにする。\n"
+        "9. 配置順: <soft>/<whisper> が文全体を囲むなら Delivery は内側 `<soft>[gentle, breathy]…</soft>`。<forceful>/<fast>/<slow> は Delivery の後ろ `[furious, shouting]<forceful>…</forceful>`。\n"
+        "10. style_caption は全体の空気感・距離感・テンポ感を表す短い一言（20文字以内）または空文字にすること。\n"
+        "11. 出力は以下の JSON オブジェクト1つのみ:\n"
         '   {"style_caption": "短い一言または空文字", "tagged_text": "対象テキストのみのタグ付き文字列"}'
     )
 
@@ -438,7 +422,7 @@ def tag_cut_with_retry(
             parsed = extract_json_object(raw_reply)
             tagged_text = str(parsed.get("tagged_text", ""))
             raw_style = str(parsed.get("style_caption", "")).strip()
-            style_caption = explicit_style if explicit_style else (raw_style[:40] or planned_style[:40])
+            style_caption = explicit_style if explicit_style else (raw_style[:50] or planned_style[:50])
         except Exception as exc:
             last_errors = [f"JSON 出力のパースに失敗しました: {exc}"]
             time.sleep(0.5)
@@ -520,7 +504,6 @@ def tag_all_cuts(
             results.append(existing_map[cid])
             continue
 
-        # すでに Pass 2 で生成した直前カットの tagged_text を引き継げるよう results を優先参照
         prev_cuts: List[Dict[str, Any]] = []
         for p_idx in range(max(0, idx - 2), idx):
             prev_cuts.append(results[p_idx] if p_idx < len(results) else cuts[p_idx])

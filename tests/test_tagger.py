@@ -108,9 +108,12 @@ def test_pass2_prompt_passes_prev_tagged_text_and_no_8_limit():
     sys_content = msgs[0]["content"]
     user_content = msgs[1]["content"]
     # 8分類フィルタではなく全ジャンル語彙が含まれていること
-    assert "calm narrative tone" in sys_content
-    assert "furious, shouting" in sys_content
-    assert "affectionate, breathy" in sys_content
+    assert "narrative" in sys_content
+    assert "gentle" in sys_content
+    assert "soft" in sys_content
+    assert "whimper" in sys_content
+    assert "グラデーション遷移" in sys_content
+    assert "サンプルのタグに引っ張られないこと" in sys_content
     # 直前カットに実際に付けたタグ付き結果が渡されていること
     assert "[playful, teasing]最初は演技だよ。" in user_content
     assert "全 3 カット中の 2 番目" in user_content
@@ -144,3 +147,16 @@ def test_pass2_inherits_prev_tag_and_rejects_leakage(tmp_path: Path):
     assert res[1]["tag_attempts"] == 2
     assert res[1]["scene_emotion"] == "本音・小声"
     assert (tmp_path / "scene_plan.json").exists()
+
+def test_pass1_four_column_bodily_reaction():
+    cuts = make_dummy_cuts()[:2]
+    reply = (
+        "SUMMARY: 強がりから息が乱れて本音が漏れる流れ。\n"
+        "0001 | 強気にからかう | 少し呼吸が浅く緊張している | 挑発的で近い距離感\n"
+        "0002 | 本音が漏れる | 声が震え息切れが混じる | 小声で切なく\n"
+    )
+    with patch("scripts.tagger.call_lm_studio", return_value=reply):
+        plan = generate_scene_plan(cuts, max_retries=1)
+    assert plan["plan_complete"] is True
+    assert "少し呼吸が浅く緊張している" in plan["cuts"]["0001"]["scene_emotion"]
+    assert "声が震え息切れが混じる" in plan["cuts"]["0002"]["scene_emotion"]
