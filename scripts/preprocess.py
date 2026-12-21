@@ -4,9 +4,10 @@ import json
 import re
 from dataclasses import dataclass, asdict
 from pathlib import Path
-from typing import List, Optional, Tuple
+from typing import Dict, List, Optional, Tuple
 
 from scripts.config import LONG_CUT_WARN_WEIGHT, MAX_CONTINUOUS_CUTS, TARGET_MAX_WEIGHT
+from scripts.pronunciation import apply_pronunciation_dict, load_pronunciation_dict
 
 ALLOWED_TAG_KEYS = {"演技", "SE", "話者", "継続", "スタイル", "声質", "シチュエーション", "速度", "シーン転換"}
 SCENE_BREAK_NAMES = {"シーン転換", "場面転換"}
@@ -31,6 +32,8 @@ class CutItem:
     scene_index: int
     paragraph_index: int
     plain_text: str
+    tts_text: str
+    asr_expected_text: str
     char_count: int
     weighted_length: float
     estimated_seconds: float
@@ -156,11 +159,15 @@ def preprocess_script(
     long_warn_chars: float = LONG_CUT_WARN_WEIGHT,
     merge_consecutive_lines: bool = True,
     max_continuous_cuts: int = MAX_CONTINUOUS_CUTS,
+    pronunciation_entries: Optional[List[Dict[str, str]]] = None,
 ) -> List[CutItem]:
+    if pronunciation_entries is None:
+        pronunciation_entries = load_pronunciation_dict()
+
     lines = script_text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
 
     current_speaker = default_speaker
-    explicit_continue: Optional[bool] = None  # None=自動(案A), True=強制ON, False=強制OFF
+    explicit_continue: Optional[bool] = None
     current_style = ""
     current_voice_caption = ""
     current_situation = ""
@@ -180,14 +187,12 @@ def preprocess_script(
         plain_line, tags = validate_and_parse_line(raw_line, idx)
         stripped_plain = plain_line.strip()
 
-        # 空行は段落/間の区切りであり、シーン転換にはしない
         if not stripped_plain and not tags:
             if in_paragraph:
                 paragraph_index += 1
                 in_paragraph = False
             continue
 
-        # Markdown 区切り線 (---) 単独行はシーン転換
         if HR_LINE_RE.match(stripped_plain) and not tags:
             if has_any_block_in_scene:
                 scene_index += 1
@@ -198,7 +203,6 @@ def preprocess_script(
             explicit_continue = False
             continue
 
-        # 制御タグの確認
         line_acting: List[InlineNote] = []
         line_se: List[str] = []
         leading_spaces = len(plain_line) - len(plain_line.lstrip())
@@ -220,7 +224,6 @@ def preprocess_script(
                 explicit_cont_for_block = False
                 scene_broke_before_text = True
             elif kind == "話者":
-                # 同じ話者の連続指定時は何もしない
                 if val != current_speaker:
                     speaker_changed_at_head = (adj_offset == 0)
                     if adj_offset == 0:
@@ -311,7 +314,6 @@ def preprocess_script(
                     "se_notes": merged_se,
                 }
             )
-            # 1回限りの明示継続/非継続を消費した後は自動判定(None)へ戻す（on が明示維持されている場合は維持）
             if explicit_continue is False:
                 explicit_continue = None
 
@@ -319,7 +321,7 @@ def preprocess_script(
     cut_seq = 1
     prev_scene: Optional[int] = None
     prev_speaker: Optional[str] = None
-    chain_len = 0  # 同一音声リフレッシュ用カウンタ (1 = 基準音声で新規生成, 2..max_continuous_cuts = 継続)
+    chain_len = 0
 
     for blk in raw_blocks:
         text = blk["text"]
@@ -371,7 +373,6 @@ def preprocess_script(
                 is_cont = False
                 chain_len = 1
             elif sub_idx > 0:
-                # 18秒超の段落内分割は同じ文脈なので最大継続数を超えても継続優先（ただし上限保護あり）
                 if chain_len < max_continuous_cuts + 1:
                     is_cont = True
                     chain_len += 1
@@ -385,7 +386,6 @@ def preprocess_script(
                 is_cont = True
                 chain_len += 1
             else:
-                # 案A寄り自動継続: 最大 max_continuous_cuts カット連続（例: 3カット）まで継続し、4カット目でリフレッシュ
                 if chain_len < max_continuous_cuts:
                     is_cont = True
                     chain_len += 1
@@ -396,8 +396,9 @@ def preprocess_script(
             prev_scene = cur_scene
             prev_speaker = cur_speaker
 
-            char_cnt = len(chunk_text)
-            w_len = calc_weighted_length(chunk_text)
+            tts_txt, asr_exp_txt = apply_pronunciation_dict(chunk_text, pronunciation_entries)
+            char_cnt = len(tts_txt)
+            w_len = calc_weighted_length(tts_txt)
             est_sec = estimate_seconds(w_len, speed=blk["speed"])
 
             cuts.append(
@@ -406,6 +407,8 @@ def preprocess_script(
                     scene_index=cur_scene,
                     paragraph_index=blk["paragraph_index"],
                     plain_text=chunk_text,
+                    tts_text=tts_txt,
+                    asr_expected_text=asr_exp_txt,
                     char_count=char_cnt,
                     weighted_length=w_len,
                     estimated_seconds=est_sec,

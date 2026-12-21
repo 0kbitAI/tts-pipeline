@@ -14,3 +14,4 @@ inputs/*.txt
 *.wav
 *.gguf
 *.safetensors
+inputs/pronunciation_dict.json

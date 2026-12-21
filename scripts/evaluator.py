@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import array
+import hashlib
 import json
 import re
 import shutil
@@ -101,13 +102,9 @@ def detect_tail_missing(actual_kana: str, expected_kana: str) -> bool:
 
 
 def detect_trailing_artifact(samples: array.array, rate: int) -> bool:
-    """
-    本編の後に 0.35秒以上の無音区間を挟んで、末尾に 0.65秒以下の短い孤立音塊（「ぽっ」「ご」等）
-    が出現していないか決定論的に検出する。
-    """
     if rate <= 0 or not samples:
         return False
-    win = max(1, int(rate * 0.05))  # 50ms 窓
+    win = max(1, int(rate * 0.05))
     active_flags: List[bool] = []
     for idx in range(0, len(samples), win):
         seg = samples[idx : idx + win]
@@ -116,27 +113,23 @@ def detect_trailing_artifact(samples: array.array, rate: int) -> bool:
         avg_abs = sum(abs(x) for x in seg) / len(seg)
         active_flags.append(avg_abs >= 120)
 
-    # 末尾の純無音をスキップ
     end = len(active_flags) - 1
     while end >= 0 and not active_flags[end]:
         end -= 1
     if end < 0:
         return False
 
-    # 最後の音塊の長さを測る
     sound_len = 0
     i = end
     while i >= 0 and active_flags[i]:
         sound_len += 1
         i -= 1
 
-    # 最後の音塊の直前の無音長さを測る
     silence_len = 0
     while i >= 0 and not active_flags[i]:
         silence_len += 1
         i -= 1
 
-    # 本編側が十分あるか (i >= 20 ≒ 1.0秒以上)
     if i >= 20 and silence_len >= 7 and 1 <= sound_len <= 13:
         return True
     return False
@@ -197,7 +190,6 @@ def is_breath_heavy_text(text: str) -> bool:
     if not text:
         return False
     sym = sum(1 for ch in text if ch in "…‥♡♥♪♫ッっ")
-    clean = strip_punct(text)
     return (sym >= 3) and (sym / max(1, len(text)) >= 0.25)
 
 
@@ -212,6 +204,7 @@ def score_take_deterministically(
 ) -> TakeEvaluation:
     breath_heavy = is_breath_heavy_text(expected_plain_text)
     eff_threshold = max(cer_threshold, 0.30) if breath_heavy else cer_threshold
+
     exp_raw = strip_punct(expected_plain_text)
     act_raw = strip_punct(asr_text)
     raw_cer = levenshtein_distance(exp_raw, act_raw) / max(1, len(exp_raw))
@@ -268,6 +261,25 @@ def score_take_deterministically(
     )
 
 
+def get_asr_expected_text(cut: Dict[str, Any]) -> str:
+    return cut.get("asr_expected_text") or cut["plain_text"]
+
+
+def compute_eval_hash(cut: Dict[str, Any], takes: List[Dict[str, Any]]) -> str:
+    take_sigs = []
+    for t in takes:
+        if t.get("status") != "ok":
+            continue
+        wp = Path(t["wav_path"])
+        w_hash = hashlib.sha256(wp.read_bytes()).hexdigest()[:16] if wp.exists() else ""
+        take_sigs.append({"p": t["pattern_index"], "h": w_hash})
+    meta = {
+        "expected": get_asr_expected_text(cut),
+        "takes": take_sigs,
+    }
+    return hashlib.sha256(json.dumps(meta, ensure_ascii=False, sort_keys=True).encode("utf-8")).hexdigest()[:16]
+
+
 def evaluate_cut_takes(
     cut: Dict[str, Any],
     takes: List[Dict[str, Any]],
@@ -280,11 +292,18 @@ def evaluate_cut_takes(
     cid = cut["cut_id"]
     cut_prog = progress["cuts"].setdefault(cid, {"takes": {}})
 
+    current_eval_hash = compute_eval_hash(cut, takes)
     existing_ev = cut_prog.get("evaluation")
-    if existing_ev and existing_ev.get("selected_wav") and Path(existing_ev["selected_wav"]).exists():
-        print(f"  Skip evaluation {cid} (already selected: score={existing_ev['best_score']})")
+    if (
+        existing_ev
+        and existing_ev.get("eval_hash") == current_eval_hash
+        and existing_ev.get("selected_wav")
+        and Path(existing_ev["selected_wav"]).exists()
+    ):
+        print(f"  Skip evaluation {cid} (unchanged: score={existing_ev['best_score']})")
         return existing_ev
 
+    expected_txt = get_asr_expected_text(cut)
     evals: List[TakeEvaluation] = []
     for t in takes:
         if t.get("status") != "ok":
@@ -295,7 +314,7 @@ def evaluate_cut_takes(
         ev = score_take_deterministically(
             pattern_index=t["pattern_index"],
             wav_path=wav_path,
-            expected_plain_text=cut["plain_text"],
+            expected_plain_text=expected_txt,
             asr_text=asr_text,
             asr_stop_reason=asr_stop,
             noise=noise,
@@ -327,6 +346,7 @@ def evaluate_cut_takes(
         "passed": best.passed,
         "selected_wav": str(selected_wav),
         "needs_review": (not best.passed),
+        "eval_hash": current_eval_hash,
         "candidates": [asdict(e) for e in evals],
     }
     cut_prog["evaluation"] = summary
@@ -361,6 +381,7 @@ def write_evaluation_reports(cuts: List[Dict[str, Any]], progress: Dict[str, Any
                 }
             )
             continue
+
         best_cand = next(c for c in ev["candidates"] if c["pattern_index"] == ev["best_pattern"])
         status_str = "OK" if ev["passed"] else "要確認"
         issues_str = ", ".join(best_cand["issues"]) if best_cand["issues"] else "-"

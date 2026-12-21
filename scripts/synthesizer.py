@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import array
 import base64
+import hashlib
 import json
 import time
 import wave
@@ -133,6 +134,36 @@ def build_speech_payload(
     return payload
 
 
+def compute_file_hash(path: Optional[Path]) -> str:
+    if not path or not path.exists():
+        return ""
+    return hashlib.sha256(path.read_bytes()).hexdigest()[:16]
+
+
+def compute_synth_hash(
+    cut: Dict[str, Any],
+    prev_wav_path: Optional[Path] = None,
+    prev_tts_text: Optional[str] = None,
+    codec_decoder: str = CODEC_DECODER,
+    speed_override: Optional[float] = None,
+) -> str:
+    eff_speed = speed_override if speed_override is not None else float(cut.get("speed", 1.0))
+    use_cont = bool(cut.get("continue_prev") and prev_wav_path and prev_wav_path.exists() and prev_tts_text)
+    meta = {
+        "tagged_text": cut.get("tagged_text", ""),
+        "style_caption": (cut.get("style_caption") or "").strip(),
+        "voice_caption_hint": (cut.get("voice_caption_hint") or "").strip(),
+        "speaker": cut.get("speaker") or "none",
+        "speed": round(eff_speed, 3),
+        "codec_decoder": codec_decoder or "",
+        "continue_prev": use_cont,
+        "prev_wav_hash": compute_file_hash(prev_wav_path) if use_cont else "",
+        "prev_text": prev_tts_text if use_cont else "",
+    }
+    raw = json.dumps(meta, ensure_ascii=False, sort_keys=True).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()[:16]
+
+
 def load_progress(progress_path: Path) -> Dict[str, Any]:
     if progress_path.exists():
         return json.loads(progress_path.read_text(encoding="utf-8"))
@@ -169,13 +200,26 @@ def synthesize_cut_patterns(
     takes_info: List[Dict[str, Any]] = []
     eff_speed = speed_override if speed_override is not None else float(cut.get("speed", 1.0))
 
+    current_input_hash = compute_synth_hash(
+        cut=cut,
+        prev_wav_path=prev_wav_path,
+        prev_tts_text=prev_plain_text,
+        speed_override=speed_override,
+    )
+
     for p_idx in range(patterns):
         p_key = str(p_idx)
         out_wav = takes_dir / f"{cid}_p{p_idx}.wav"
 
         existing = cut_prog["takes"].get(p_key)
-        if existing and existing.get("status") == "ok" and out_wav.exists() and out_wav.stat().st_size > 44:
-            print(f"  Skip {cid}_p{p_idx} (already generated: {existing['duration_sec']}s)")
+        if (
+            existing
+            and existing.get("status") == "ok"
+            and existing.get("input_hash") == current_input_hash
+            and out_wav.exists()
+            and out_wav.stat().st_size > 44
+        ):
+            print(f"  Skip {cid}_p{p_idx} (unchanged: {existing['duration_sec']}s)")
             takes_info.append(existing)
             continue
 
@@ -234,6 +278,7 @@ def synthesize_cut_patterns(
                     "rms": metrics.rms,
                     "stop_reason": stop_reason,
                     "attempts": attempt,
+                    "input_hash": current_input_hash,
                     "status": "ok",
                 }
                 cut_prog["takes"][p_key] = take_record
@@ -307,7 +352,7 @@ def synthesize_all_cuts(
         )
 
         prev_wav = Path(takes[0]["wav_path"]) if takes else None
-        prev_text = cut["plain_text"]
+        prev_text = cut.get("tts_text") or cut["plain_text"]
         prev_speaker = cur_speaker
 
     return progress

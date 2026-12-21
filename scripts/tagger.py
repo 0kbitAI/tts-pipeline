@@ -28,7 +28,6 @@ def load_tag_reference() -> str:
 
 
 def strip_thinking_blocks(text: str) -> str:
-    """思考モデルが出力に含める <think>...</think> ブロックを除去する。"""
     return re.sub(r"<think>.*?</think>", "", text, flags=re.DOTALL).strip()
 
 
@@ -358,7 +357,7 @@ def build_prompt(
         "1. [参考・前のセリフ] や [参考・次のセリフ] は文脈・タグの流れを合わせるための参照専用です。絶対に出力 (tagged_text) に含めないこと。\n"
         "2. **感情のグラデーション遷移（ブツ切り防止）**: 原稿の感情の揺れに合わせて、カット内の適切な位置で何度でもタグを更新・再指定してよい。\n"
         "   ただし、全く別系統のタグへ唐突にジャンプすると音声がブツ切りになるため、直前のデリバリータグ（および前カット末尾のタグ）から形容詞を 1〜2語引き継ぎつつ少しずつ入れ替え・追加して滑らかに繋ぐこと。\n"
-        "   例: `[flustered] 〜 [flustered, tearful] 〜 [flustered, tearful, breathless]` や `[A, B, C] 〜 [A, B, D]`、音タグの後の再指定 `[A, B]…[coughing]…[A, B]`。\n"
+        "   例: `[flustered] 〜 [flustered, tearful] 〜 [flustered, tearful, breathless]` や `[A, B, C] 〜 [A, B, D]`、音タグの後の再指定 `[A, B]…[coughing]…[A, B]`。\n   ※【感情の持続補強】長い文や [breathy sigh] / [pause] 等の音タグ・</soft> 等の後ろは感情が薄れて棒読みになりやすいため、元のベース感情 `[A, B]` を再指定して感情を維持・強化してよい。\n"
         "3. **1つの角括弧内に2〜3語を混ぜてブレンド**: 複雑な感情や二面性は `[tagA][tagB]` と並べず、1つの `[...]` の中にカンマ区切りで 2〜3語混ぜて表現すること（例: `[playful, flustered, breathy]`）。\n"
         "   ※ `[A][B]` と2つ並べてよいのは `[音/息タグ][デリバリータグ]` の組合せ時のみ（例: `[soft breathy exhale][teasing, breathy]`）。\n"
         "4. **身体的反応の反映**: 感情だけでなく、台本や演出ガイドにある身体的反応（息切れ・震え・かすれ・涙声・吐息・緊張）を `breathy`, `breathless`, `trembling`, `shaky`, `strained`, `panting`, `soft gasp`, `shaky inhale` 等の語彙で積極的に表現すること。\n"
@@ -372,11 +371,18 @@ def build_prompt(
         '   {"style_caption": "短い一言または空文字", "tagged_text": "対象テキストのみのタグ付き文字列"}'
     )
 
+    target_text = cut.get("tts_text") or cut["plain_text"]
+    orig_note = (
+        f"\n（※元台本の漢字/英語表記: {cut['plain_text']} / ただしタグ付けは上の対象テキストの表記を変えずに行うこと）"
+        if target_text != cut["plain_text"]
+        else ""
+    )
+
     user_msg = (
         f"【文脈・位置・全体演出（※出力に含めないこと）】\n{context_block}\n\n"
         f"【スタイル】{style_instruction}\n"
         f"{acting_notes_str}\n\n"
-        f"【今回のタグ付け対象テキスト（この文字列のみを1文字も改変せずタグ付けせよ）】\n{cut['plain_text']}"
+        f"【今回のタグ付け対象テキスト（この文字列のみを1文字も改変せずタグ付けせよ）】\n{target_text}{orig_note}"
     )
 
     if feedback_errors:
@@ -406,6 +412,7 @@ def tag_cut_with_retry(
     plan_entry = (scene_plan or {}).get("cuts", {}).get(cid, {})
     explicit_style = (cut.get("style_hint") or "").strip()
     planned_style = (plan_entry.get("style_caption") or "").strip()
+    target_tts = cut.get("tts_text") or cut["plain_text"]
 
     for attempt in range(1, max_retries + 1):
         messages = build_prompt(
@@ -428,10 +435,10 @@ def tag_cut_with_retry(
             time.sleep(0.5)
             continue
 
-        val = validate_irodori_tagging(tagged_text, cut["plain_text"])
+        val = validate_irodori_tagging(tagged_text, target_tts)
         if not val.valid:
             trimmed = re.sub(r"(\]|</(?:soft|whisper|slow|fast|forceful|emphasis|stress)>)[ ]+", r"\1", tagged_text)
-            val_trimmed = validate_irodori_tagging(trimmed, cut["plain_text"])
+            val_trimmed = validate_irodori_tagging(trimmed, target_tts)
             if val_trimmed.valid:
                 tagged_text = trimmed
                 val = val_trimmed
@@ -499,9 +506,12 @@ def tag_all_cuts(
 
     for idx, cut in enumerate(cuts):
         cid = cut["cut_id"]
-        if resume and cid in existing_map and existing_map[cid].get("plain_text") == cut["plain_text"]:
+        cur_tts = cut.get("tts_text") or cut["plain_text"]
+        ex = existing_map.get(cid)
+        ex_tts = (ex.get("tts_text") or ex.get("plain_text")) if ex else None
+        if resume and ex and (ex.get("manual_edited") or (ex.get("plain_text") == cut["plain_text"] and ex_tts == cur_tts)):
             print(f"Skip tagging cut {cid} (already tagged)")
-            results.append(existing_map[cid])
+            results.append(ex)
             continue
 
         prev_cuts: List[Dict[str, Any]] = []
