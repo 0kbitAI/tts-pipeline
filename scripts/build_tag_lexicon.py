@@ -23,10 +23,21 @@ EVENT_KEYWORDS: Set[str] = {
     "yawn", "yawning", "hesitation",
 }
 
+# 単一語(closed-mouth, murmur等)をDelivery側から奪わないよう、複数語タグ時のみEvent扱い
+MULTI_WORD_EVENT_KEYWORDS: Set[str] = {
+    "catch", "mouth", "murmur", "slurping", "smacking", "sound", "sounds",
+    "squeak", "squeal", "sucking", "tongue", "vocalization", "vocalizations", "yelp",
+}
+
 
 def is_event_tag(tag_text: str) -> bool:
-    words = set(re.split(r"[\s,\-]+", tag_text.lower()))
-    return bool(words & EVENT_KEYWORDS)
+    s = tag_text.strip().lower()
+    words = set(re.split(r"[\s,\-]+", s))
+    if words & EVENT_KEYWORDS:
+        return True
+    if (" " in s or "," in s) and (words & MULTI_WORD_EVENT_KEYWORDS):
+        return True
+    return False
 
 
 def build_tier1_lexicon(csv_path: Path, out_path: Path) -> str:
@@ -56,16 +67,14 @@ def build_tier1_lexicon(csv_path: Path, out_path: Path) -> str:
             if w and w not in STOP_WORDS and not w.isdigit():
                 atom_counter[w] += 1
 
-    # 出現頻度順に全アトム語彙（1語も間引かない）とイベントタグ・デリバリー単体語を整理
     single_delivery_words = sorted(
         {t.lower() for t in delivery_phrases if " " not in t and "," not in t}
     )
     all_atoms_sorted = [w for w, _ in atom_counter.most_common()]
-    # イベント音タグは Tier 1 のすべてを収録（重複除去）
     unique_events = list(dict.fromkeys(event_tags))
 
     lines = [
-        "【Irodori-TTS v5 Tier 1 完全語彙リファレンス（docs/tags.csv Tier1 916件から抽出・欠落なし）】",
+        f"【Irodori-TTS v5 Tier 1 完全語彙リファレンス（docs/tags.csv Tier1 {len(tier1_tags)}件から抽出・欠落なし）】",
         "※以下の基礎語彙を 2〜3語カンマ区切りで自由に組み合わせてブレンドすること（例: [flustered, tearful, breathy]）。",
         "",
         f"■ 1. Delivery 基礎語彙・形容詞・副詞（全 {len(all_atoms_sorted)}語・頻度順・間引きなし）:",

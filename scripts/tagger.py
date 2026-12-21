@@ -255,7 +255,7 @@ def generate_scene_plan(
                 try:
                     raw = call_lm_studio(
                         [{"role": "system", "content": sys_msg}, {"role": "user", "content": user_msg}],
-                        max_tokens=2048,
+                        max_tokens=4096,
                         temperature=0.2,
                     )
                 except Exception as exc:
@@ -339,6 +339,8 @@ def build_prompt(
             if pc.get("scene_index") == cut.get("scene_index"):
                 if rel == 1 and pc.get("tagged_text"):
                     context_lines.append(f"[参考・1つ前のセリフ(付与済みタグ)]: {pc['tagged_text']}")
+                    if (pc.get("style_caption") or "").strip():
+                        context_lines.append(f"[参考・1つ前の距離感/テンポ]: {pc['style_caption'].strip()}")
                 else:
                     context_lines.append(f"[参考・{rel}つ前のセリフ]: {pc['plain_text']}")
 
@@ -353,20 +355,26 @@ def build_prompt(
         "与えられた【今回のタグ付け対象テキスト】のみに対し、元の日本語文字を1文字も変更・追加・削除せず、\n"
         "Irodori-TTS v5 の英語タグ [...] と許可された7種のスコープタグのみを挿入してください。\n\n"
         f"{tag_reference}\n\n"
-        "【絶対ルール（グラデーション遷移と感情ブレンド）】\n"
+        "【絶対ルール（グラデーション遷移・感情ブレンド・音タグ配置）】\n"
         "1. [参考・前のセリフ] や [参考・次のセリフ] は文脈・タグの流れを合わせるための参照専用です。絶対に出力 (tagged_text) に含めないこと。\n"
         "2. **感情のグラデーション遷移（ブツ切り防止）**: 原稿の感情の揺れに合わせて、カット内の適切な位置で何度でもタグを更新・再指定してよい。\n"
         "   ただし、全く別系統のタグへ唐突にジャンプすると音声がブツ切りになるため、直前のデリバリータグ（および前カット末尾のタグ）から形容詞を 1〜2語引き継ぎつつ少しずつ入れ替え・追加して滑らかに繋ぐこと。\n"
-        "   例: `[flustered] 〜 [flustered, tearful] 〜 [flustered, tearful, breathless]` や `[A, B, C] 〜 [A, B, D]`、音タグの後の再指定 `[A, B]…[coughing]…[A, B]`。\n   ※【感情の持続補強】長い文や [breathy sigh] / [pause] 等の音タグ・</soft> 等の後ろは感情が薄れて棒読みになりやすいため、元のベース感情 `[A, B]` を再指定して感情を維持・強化してよい。\n"
+        "   例: `[flustered] 〜 [flustered, tearful] 〜 [flustered, tearful, breathless]` や `[A, B, C] 〜 [A, B, D]`、音タグの後の再指定 `[A, B]…[coughing]…[A, B]`。\n"
+        "   ※【感情の持続補強】長い文や [breathy sigh] / [pause] 等の音タグ・</soft> 等の後ろは感情が薄れて棒読みになりやすいため、元のベース感情 `[A, B]` を再指定して感情を維持・強化してよい。\n"
         "3. **1つの角括弧内に2〜3語を混ぜてブレンド**: 複雑な感情や二面性は `[tagA][tagB]` と並べず、1つの `[...]` の中にカンマ区切りで 2〜3語混ぜて表現すること（例: `[playful, flustered, breathy]`）。\n"
         "   ※ `[A][B]` と2つ並べてよいのは `[音/息タグ][デリバリータグ]` の組合せ時のみ（例: `[soft breathy exhale][teasing, breathy]`）。\n"
-        "4. **身体的反応の反映**: 感情だけでなく、台本や演出ガイドにある身体的反応（息切れ・震え・かすれ・涙声・吐息・緊張）を `breathy`, `breathless`, `trembling`, `shaky`, `strained`, `panting`, `soft gasp`, `shaky inhale` 等の語彙で積極的に表現すること。\n"
+        "4. **身体的反応・音タグ配置・本文擬音との併用**:\n"
+        "   - 感情だけでなく、息切れ・震え・かすれ・涙声・吐息・緊張などの身体的反応を `breathy`, `breathless`, `trembling`, `shaky`, `strained`, `panting`, `soft gasp`, `shaky inhale` 等の語彙で積極的に表現すること。\n"
+        "   - Sound / Event タグは **文頭・文末・`、`や`……`などのフレーズ境界** にのみ置き、**語中（単語や文節の途中）には置かないこと**。\n"
+        "   - 本文にすでにある短い感嘆・擬音（`あっ` `んっ` `ふふっ` `ちゅっ` `れろ` 等）は1文字も改変せず、その前後に対応する音タグ（`[sharp gasp]`, `[breathy moan]`, `[soft breathy giggle]`, `[wet mouth sounds]` 等）を添えて併用すること。\n"
+        "   - 親密・吐息・成人向けシーンでは、`gasp`, `sigh`, `breath`, `panting` をベースに高密度配置しないと普通の囁きに聞こえるため、積極的に挟むこと（目安: 8秒未満で10秒あたり7〜10個、8〜15秒で4〜7個、長尺で3〜5個程度。喘ぎ声・うめき声・口音はアクセントとして配置。通常の会話/朗読は過剰に入れず文脈に合わせる）。\n"
+        "   - 「舐める」表現に単体の `[licking]` は避け、`[wet mouth sounds]` / `[wet mouth and tongue sounds]` / `[wet sucking and slurping sounds]` を使うこと。\n"
         "5. **サンプルのタグに引っ張られないこと**: リファレンス内の定番例に安易に偏らず、このカットの感情・身体反応に最適な形容詞を Tier 1 全語彙から柔軟に選んで組み合わせること。\n"
         "6. **原稿厳守**: 対象テキストの文字・句読点・記号（特に「…」の連続個数や「♡」「♪」の位置）を1文字も変えないこと。\n"
         "7. [...] は必ず小文字の英語のみ（[笑い] 禁止）。タグと日本語の間にスペースを入れない。\n"
-        "8. スコープタグは <soft>, <whisper>, <slow>, <fast>, <forceful>, <emphasis>, <stress> の7種のみ使用可（<chuckle> や <sigh> は禁止、音タグは必ず [...] を使うこと）。必ず開始と閉じをペアにする。\n"
-        "9. 配置順: <soft>/<whisper> が文全体を囲むなら Delivery は内側 `<soft>[gentle, breathy]…</soft>`。<forceful>/<fast>/<slow> は Delivery の後ろ `[furious, shouting]<forceful>…</forceful>`。\n"
-        "10. style_caption は全体の空気感・距離感・テンポ感を表す短い一言（20文字以内）または空文字にすること。\n"
+        "8. スコープタグは <soft>, <whisper>, <slow>, <fast>, <forceful>, <emphasis>, <stress> の7種のみ使用可（<chuckle> や <sigh> は禁止、音タグは必ず [...] を使うこと）。必ず開始と閉じをペアにする。ささやき系は <soft> ではなく <whisper> を優先し、強調は希少な <stress> より <emphasis> を基本とする。\n"
+        "9. 配置順: <soft>/<whisper> が文全体を囲むなら **Delivery は内側、冒頭の音タグは外側**（例: `[wet mouth sound]<soft>[breathy, teasing]…</soft>`）。<forceful>/<fast>/<slow> は **Delivery の後ろ**（例: `[furious, shouting]<forceful>…</forceful>`）。<forceful> はピークのフレーズへ部分適用する。\n"
+        "10. 台本が求める演技の強さを勝手に弱めてただの吐息に置き換えないこと。style_caption は全体の空気感・距離感・テンポ感を表す短い一言（20文字以内）または空文字とし、「成人の声」などの不要な年齢説明は入れないこと。\n"
         "11. 出力は以下の JSON オブジェクト1つのみ:\n"
         '   {"style_caption": "短い一言または空文字", "tagged_text": "対象テキストのみのタグ付き文字列"}'
     )
@@ -425,10 +433,12 @@ def tag_cut_with_retry(
             feedback_errors=last_errors if last_errors else None,
         )
         try:
-            raw_reply = call_lm_studio(messages, max_tokens=1024)
+            raw_reply = call_lm_studio(messages, max_tokens=1536)
             parsed = extract_json_object(raw_reply)
             tagged_text = str(parsed.get("tagged_text", ""))
             raw_style = str(parsed.get("style_caption", "")).strip()
+            if raw_style in {"-", "なし", "特になし"}:
+                raw_style = ""
             style_caption = explicit_style if explicit_style else (raw_style[:50] or planned_style[:50])
         except Exception as exc:
             last_errors = [f"JSON 出力のパースに失敗しました: {exc}"]

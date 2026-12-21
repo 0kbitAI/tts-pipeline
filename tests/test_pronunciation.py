@@ -110,8 +110,8 @@ def test_hash_diff_resynthesis_and_asr_expected_text(tmp_path: Path):
     with patch("scripts.synthesizer.requests.post", side_effect=[make_resp(wav1), make_resp(wav2)]) as mp1:
         synthesize_all_cuts(cuts_file, job_dir, patterns=1, max_retries=2)
         assert mp1.call_count == 2
-        # 2カット目に送られた original_text が tts_text ("井織の実符。") であること
-        assert mp1.call_args_list[1].kwargs["json"]["original_text"] == "井織の実符。"
+        # 2カット目に送られた original_text がタグ付き tts_text ("[calm]井織の実符。") であること
+        assert mp1.call_args_list[1].kwargs["json"]["original_text"] == "[calm]井織の実符。"
 
     # 変更なし再実行: スキップ (0回)
     with patch("scripts.synthesizer.requests.post") as mp_skip:

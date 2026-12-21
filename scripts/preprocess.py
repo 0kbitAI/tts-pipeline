@@ -159,6 +159,7 @@ def preprocess_script(
     long_warn_chars: float = LONG_CUT_WARN_WEIGHT,
     merge_consecutive_lines: bool = True,
     max_continuous_cuts: int = MAX_CONTINUOUS_CUTS,
+    continue_across_paragraphs: bool = False,
     pronunciation_entries: Optional[List[Dict[str, str]]] = None,
 ) -> List[CutItem]:
     if pronunciation_entries is None:
@@ -234,8 +235,7 @@ def preprocess_script(
             elif kind == "継続":
                 new_cont = (val == "on")
                 if adj_offset == 0:
-                    if not new_cont:
-                        settings_changed_at_head = True
+                    settings_changed_at_head = True
                     explicit_cont_for_block = new_cont
                 explicit_continue = new_cont
             elif kind == "スタイル":
@@ -314,12 +314,14 @@ def preprocess_script(
                     "se_notes": merged_se,
                 }
             )
-            if explicit_continue is False:
+            # 先頭で消費した {継続:on|off} はこのブロック限りにし、後続段落へ漏れ残らないようにする
+            if explicit_cont_for_block is not None:
                 explicit_continue = None
 
     cuts: List[CutItem] = []
     cut_seq = 1
     prev_scene: Optional[int] = None
+    prev_para: Optional[int] = None
     prev_speaker: Optional[str] = None
     chain_len = 0
 
@@ -362,18 +364,20 @@ def preprocess_script(
                     )
 
             cur_scene = blk["scene_index"]
+            cur_para = blk["paragraph_index"]
             cur_speaker = blk["speaker"]
             can_technically_continue = (
                 prev_scene is not None
                 and cur_scene == prev_scene
                 and cur_speaker == prev_speaker
             )
+            same_paragraph = (prev_para is not None and cur_para == prev_para)
 
             if not can_technically_continue:
                 is_cont = False
                 chain_len = 1
             elif sub_idx > 0:
-                if chain_len < max_continuous_cuts + 1:
+                if chain_len < max_continuous_cuts:
                     is_cont = True
                     chain_len += 1
                 else:
@@ -385,15 +389,19 @@ def preprocess_script(
             elif blk["explicit_continue"] is True:
                 is_cont = True
                 chain_len += 1
-            else:
+            elif same_paragraph or continue_across_paragraphs:
                 if chain_len < max_continuous_cuts:
                     is_cont = True
                     chain_len += 1
                 else:
                     is_cont = False
                     chain_len = 1
+            else:
+                is_cont = False
+                chain_len = 1
 
             prev_scene = cur_scene
+            prev_para = cur_para
             prev_speaker = cur_speaker
 
             tts_txt, asr_exp_txt = apply_pronunciation_dict(chunk_text, pronunciation_entries)
@@ -405,7 +413,7 @@ def preprocess_script(
                 CutItem(
                     cut_id=f"{cut_seq:04d}",
                     scene_index=cur_scene,
-                    paragraph_index=blk["paragraph_index"],
+                    paragraph_index=cur_para,
                     plain_text=chunk_text,
                     tts_text=tts_txt,
                     asr_expected_text=asr_exp_txt,
@@ -448,6 +456,7 @@ if __name__ == "__main__":
     parser.add_argument("--default-speaker", default="none")
     parser.add_argument("--speed", type=float, default=1.0)
     parser.add_argument("--keep-lines", action="store_true")
+    parser.add_argument("--continue-paragraphs", action="store_true", help="Auto-continue across blank lines within the same scene.")
     args = parser.parse_args()
 
     text = read_text_auto(args.input_file)
@@ -456,6 +465,7 @@ if __name__ == "__main__":
         default_speaker=args.default_speaker,
         default_speed=args.speed,
         merge_consecutive_lines=(not args.keep_lines),
+        continue_across_paragraphs=args.continue_paragraphs,
     )
     save_cuts_json(result, args.output)
     warn_count = sum(1 for c in result if c.duration_warning)

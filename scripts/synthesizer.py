@@ -352,7 +352,7 @@ def synthesize_all_cuts(
         )
 
         prev_wav = Path(takes[0]["wav_path"]) if takes else None
-        prev_text = cut.get("tts_text") or cut["plain_text"]
+        prev_text = cut.get("tagged_text") or cut.get("tts_text") or cut["plain_text"]
         prev_speaker = cur_speaker
 
     return progress

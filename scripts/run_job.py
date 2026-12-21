@@ -49,7 +49,7 @@ def run_synthesis_and_eval_loop(
     progress = load_progress(progress_path)
 
     prev_best_wav: Optional[Path] = None
-    prev_tts_text: Optional[str] = None
+    prev_orig_text: Optional[str] = None
     prev_speaker: Optional[str] = None
     consecutive_cut_failures = 0
 
@@ -69,7 +69,7 @@ def run_synthesis_and_eval_loop(
             existing_ev = progress["cuts"].get(cid, {}).get("evaluation")
             if existing_ev and existing_ev.get("selected_wav") and Path(existing_ev["selected_wav"]).exists():
                 prev_best_wav = Path(existing_ev["selected_wav"])
-                prev_tts_text = cut.get("tts_text") or cut["plain_text"]
+                prev_orig_text = cut.get("tagged_text") or cut.get("tts_text") or cut["plain_text"]
                 prev_speaker = cur_speaker
             else:
                 prev_best_wav = None
@@ -78,7 +78,7 @@ def run_synthesis_and_eval_loop(
         print(f"--- Cut {cid}/{len(tagged_cuts):04d} (speaker={cur_speaker}, continue={cut.get('continue_prev')}) ---")
 
         use_prev_wav = prev_best_wav if (cut.get("continue_prev") and prev_speaker == cur_speaker) else None
-        use_prev_text = prev_tts_text if use_prev_wav else None
+        use_prev_text = prev_orig_text if use_prev_wav else None
 
         try:
             takes = synthesize_cut_patterns(
@@ -116,7 +116,7 @@ def run_synthesis_and_eval_loop(
         )
 
         prev_best_wav = Path(eval_summary["selected_wav"])
-        prev_tts_text = cut.get("tts_text") or cut["plain_text"]
+        prev_orig_text = cut.get("tagged_text") or cut.get("tts_text") or cut["plain_text"]
         prev_speaker = cur_speaker
 
     write_evaluation_reports(tagged_cuts, progress, job_dir)

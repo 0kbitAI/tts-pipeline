@@ -26,7 +26,7 @@ def test_basic_custom_tags_and_preservation():
     assert c.acting_notes[1].char_offset == len("ただいまー！")
 
 
-def test_blank_line_does_not_split_scene_and_hr_or_tag_splits_scene():
+def test_blank_line_does_not_split_scene_and_resets_auto_continue_by_default():
     script = (
         "{話者:ref01}\n"
         "一段落目です。\n\n"
@@ -39,37 +39,47 @@ def test_blank_line_does_not_split_scene_and_hr_or_tag_splits_scene():
     )
     cuts = preprocess_script(script, max_continuous_cuts=3)
     assert len(cuts) == 5
-    # シーン番号の確認
     assert [c.scene_index for c in cuts] == [0, 0, 0, 1, 2]
-    # "---" 自体は読み上げテキストに含まれないこと
     assert all("---" not in c.plain_text for c in cuts)
-    # 案A継続: シーン0内で 1=False, 2=True, 3=True、シーン転換後の4,5=False
-    assert [c.continue_prev for c in cuts] == [False, True, True, False, False]
+    # 案A: 空行を挟む別段落はデフォルトで継続リセット
+    assert [c.continue_prev for c in cuts] == [False, False, False, False, False]
+
+    # オプションで旧挙動（同一シーン内の段落跨ぎ継続）へ切替可能
+    cuts_legacy = preprocess_script(script, max_continuous_cuts=3, continue_across_paragraphs=True)
+    assert [c.continue_prev for c in cuts_legacy] == [False, True, True, False, False]
 
 
 def test_speaker_change_keeps_scene_but_resets_audio_continue_and_same_speaker_keeps_continue():
     script = (
         "{話者:ref_a}\n"
-        "Aさんのセリフ1。\n\n"
-        "{話者:ref_a}同じ話者の再指定なので継続します。\n\n"
-        "{話者:ref_b}Bさんに変わっても同じシーンですが継続は切れます。\n\n"
+        "Aさんのセリフ1。\n"
+        "{話者:ref_a}同じ話者の再指定なので継続します。\n"
+        "{話者:ref_b}Bさんに変わっても同じシーンですが継続は切れます。\n"
         "Bさんの次のセリフは継続します。\n"
     )
-    cuts = preprocess_script(script, max_continuous_cuts=3)
+    cuts = preprocess_script(script, max_continuous_cuts=3, merge_consecutive_lines=False)
     assert len(cuts) == 4
-    # 全員同じシーン0のまま
     assert [c.scene_index for c in cuts] == [0, 0, 0, 0]
-    # 1(A)=False, 2(同じA)=True, 3(Bに変更)=False, 4(同じB)=True
     assert [c.continue_prev for c in cuts] == [False, True, False, True]
+
+
+def test_explicit_continue_on_applies_only_to_next_block():
+    script = (
+        "{話者:ref01}\n"
+        "一段落目です。\n\n"
+        "{継続:on}明示継続した二段落目です。\n\n"
+        "三段落目は継続が漏れずリセットされます。\n"
+    )
+    cuts = preprocess_script(script, max_continuous_cuts=3)
+    assert [c.continue_prev for c in cuts] == [False, True, False]
 
 
 def test_plan_a_refreshes_every_3_cuts():
     script = (
         "{話者:ref01}\n"
-        "一。\n\n二。\n\n三。\n\n四。\n\n五。\n"
+        "一。\n二。\n三。\n四。\n五。\n"
     )
-    cuts = preprocess_script(script, max_continuous_cuts=3)
-    # 1:False -> 2:True -> 3:True -> 4:False(リフレッシュ) -> 5:True
+    cuts = preprocess_script(script, max_continuous_cuts=3, merge_consecutive_lines=False)
     assert [c.continue_prev for c in cuts] == [False, True, True, False, True]
 
 
@@ -135,6 +145,7 @@ def test_weighted_length_splits_breath_lines_with_auto_continue():
 def test_syntax_errors_fail_deterministically(bad_script: str):
     with pytest.raises(ScriptSyntaxError):
         preprocess_script(bad_script)
+
 
 def test_read_text_auto_encodings(tmp_path: Path):
     from scripts.preprocess import read_text_auto
